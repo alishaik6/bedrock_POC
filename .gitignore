@@ -1,0 +1,7 @@
+package/
+lambda_deployment.zip
+__pycache__/
+*.pyc
+.env
+*.so
+.DS_Store

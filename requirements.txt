@@ -1,0 +1,15 @@
+# AWS Lambda Requirements for Log Analysis with Bedrock
+# Install these dependencies when packaging for Lambda
+
+# AWS Bedrock integration (AWS recommended)
+langchain-aws==0.2.10
+
+# LangChain core
+langchain-core>=0.3.58
+
+# Pydantic for data validation
+pydantic>=2.10.0
+pydantic-core>=2.27.0
+
+# Note: boto3 and botocore are already available in Lambda runtime
+# Do NOT include: boto3, botocore, json, os, sys, base64, gzip
