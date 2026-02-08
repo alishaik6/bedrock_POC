@@ -2,7 +2,7 @@
 
 import re
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional, Tuple
 
 
 class ParsedLog:
@@ -16,6 +16,7 @@ class ParsedLog:
         service: Optional[str] = None,
         message: Optional[str] = None,
         stack_trace: Optional[str] = None,
+        file_references: Optional[List[Tuple[str, int]]] = None,
     ):
         self.raw_log = raw_log
         self.level = level
@@ -23,6 +24,7 @@ class ParsedLog:
         self.service = service
         self.message = message
         self.stack_trace = stack_trace
+        self.file_references = file_references or []
 
     def to_dict(self):
         """Convert to dictionary representation."""
@@ -33,6 +35,7 @@ class ParsedLog:
             "service": self.service,
             "message": self.message,
             "stack_trace": self.stack_trace,
+            "file_references": self.file_references,
         }
 
     def __repr__(self):
@@ -83,6 +86,7 @@ def parse_log(log_string: str) -> ParsedLog:
             ):
                 parsed.stack_trace = remaining
 
+        parsed.file_references = extract_file_references(log_string)
         return parsed
 
     # Pattern 2: ISO timestamp format
@@ -102,6 +106,7 @@ def parse_log(log_string: str) -> ParsedLog:
         if len(lines) > 1:
             parsed.stack_trace = "\n".join(lines[1:])
 
+        parsed.file_references = extract_file_references(log_string)
         return parsed
 
     # Pattern 3: Simple level and message (no timestamp/service)
@@ -119,6 +124,7 @@ def parse_log(log_string: str) -> ParsedLog:
         if len(lines) > 1:
             parsed.stack_trace = "\n".join(lines[1:])
 
+        parsed.file_references = extract_file_references(log_string)
         return parsed
 
     # Fallback: Try to extract level anywhere in the first line
@@ -146,7 +152,53 @@ def parse_log(log_string: str) -> ParsedLog:
         ):
             parsed.stack_trace = remaining
 
+    parsed.file_references = extract_file_references(log_string)
     return parsed
+
+
+def extract_file_references(log_string: str) -> List[Tuple[str, int]]:
+    """
+    Extract file path and line number references from a log/stack trace.
+
+    Supports:
+        - Python: File "path/to/file.py", line 42
+        - Java/Kotlin: at com.example.MyClass.method(MyClass.java:42)
+        - Node.js/TypeScript: at Object.<anonymous> (/app/src/handler.ts:15:3)
+        - Go: main.go:42
+        - Generic: filename.ext:line_number patterns
+
+    Args:
+        log_string: Raw log string potentially containing stack traces
+
+    Returns:
+        List of (file_path, line_number) tuples
+    """
+    refs = []
+    seen = set()
+
+    patterns = [
+        # Python: File "path/to/file.py", line 42
+        r'File "([^"]+\.py)", line (\d+)',
+        # Java/Kotlin: at package.Class.method(File.java:42)
+        r'\(([A-Za-z0-9_]+\.(?:java|kt|scala)):(\d+)\)',
+        # Node.js/TS: at ... (/path/to/file.js:15:3) or (path/to/file.ts:15:3)
+        r'\((?:/[^)]*?/)?([^):]+\.(?:js|ts|mjs|cjs)):(\d+)(?::\d+)?\)',
+        # Go: filename.go:42
+        r'\b([A-Za-z0-9_/.-]+\.go):(\d+)\b',
+        # Generic: path/to/file.ext:line_number (common extensions)
+        r'\b([A-Za-z0-9_/.-]+\.(?:py|js|ts|rb|rs|cpp|c|h|cs|php|swift|java|kt|go|scala)):(\d+)\b',
+    ]
+
+    for pattern in patterns:
+        for match in re.finditer(pattern, log_string):
+            file_path = match.group(1)
+            line_number = int(match.group(2))
+            key = (file_path, line_number)
+            if key not in seen:
+                seen.add(key)
+                refs.append((file_path, line_number))
+
+    return refs
 
 
 def format_parsed_log(parsed_log: ParsedLog) -> str:

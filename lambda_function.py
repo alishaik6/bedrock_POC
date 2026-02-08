@@ -9,7 +9,8 @@ import os
 from typing import Any, Dict
 
 from src.parsers.log_parser import parse_log, format_parsed_log
-from src.agent.prompts import create_analysis_prompt
+from src.agent.prompts import create_analysis_prompt, create_code_aware_analysis_prompt
+from src.github.repo_fetcher import fetch_files_for_log, format_code_context
 
 
 def get_bedrock_claude():
@@ -36,12 +37,21 @@ def get_bedrock_claude():
     )
 
 
-def analyze_log(log_string: str) -> Dict[str, Any]:
+def analyze_log(
+    log_string: str,
+    github_repo_url: str = None,
+    github_token: str = None,
+) -> Dict[str, Any]:
     """
     Analyze a log string using Claude via Bedrock.
 
+    When a GitHub repo URL is provided, fetches relevant source files
+    referenced in the stack trace and includes them as context for Claude.
+
     Args:
         log_string: Raw log string to analyze
+        github_repo_url: Optional GitHub repo URL for source code context
+        github_token: Optional GitHub PAT for private repos
 
     Returns:
         Dictionary with analysis results
@@ -64,24 +74,56 @@ def analyze_log(log_string: str) -> Dict[str, Any]:
             "level": parsed.level,
             "service": parsed.service,
             "message": parsed.message,
-            "has_stack_trace": parsed.stack_trace is not None
+            "has_stack_trace": parsed.stack_trace is not None,
+            "file_references": [
+                {"file": f, "line": l} for f, l in parsed.file_references
+            ],
         }
         print(f"Parsed: level={parsed.level}, service={parsed.service}")
+        if parsed.file_references:
+            print(f"Found {len(parsed.file_references)} file reference(s) in stack trace")
 
         # Step 2: Format for LLM
         formatted_log = format_parsed_log(parsed)
 
-        # Step 3: Invoke Bedrock
-        print(f"Calling Bedrock Claude...")
-        prompt = create_analysis_prompt()
-        llm = get_bedrock_claude()
-        chain = prompt | llm
+        # Step 3: Optionally fetch source code from GitHub
+        code_context = ""
+        source_files_fetched = []
 
-        response = chain.invoke({"log_data": formatted_log})
+        if github_repo_url and parsed.file_references:
+            print(f"Fetching source files from {github_repo_url}...")
+            fetched_files = fetch_files_for_log(
+                github_repo_url, parsed.file_references, token=github_token
+            )
+            if fetched_files:
+                code_context = format_code_context(fetched_files)
+                source_files_fetched = list(fetched_files.keys())
+                print(f"Fetched {len(source_files_fetched)} file(s): {source_files_fetched}")
+            else:
+                print("No source files could be fetched from GitHub")
+        elif github_repo_url:
+            print("GitHub repo provided but no file references found in log")
+
+        # Step 4: Invoke Bedrock with appropriate prompt
+        print(f"Calling Bedrock Claude...")
+        llm = get_bedrock_claude()
+
+        if code_context:
+            prompt = create_code_aware_analysis_prompt()
+            chain = prompt | llm
+            response = chain.invoke({
+                "log_data": formatted_log,
+                "code_context": code_context,
+            })
+        else:
+            prompt = create_analysis_prompt()
+            chain = prompt | llm
+            response = chain.invoke({"log_data": formatted_log})
+
         analysis_text = response.content
         print(f"Received analysis ({len(analysis_text)} chars)")
 
-        # Step 4: Parse structured sections
+        # Step 5: Parse structured sections
         sections = parse_analysis_sections(analysis_text)
 
         result["analysis"] = {
@@ -89,8 +131,13 @@ def analyze_log(log_string: str) -> Dict[str, Any]:
             "what_happened": sections.get("what_happened"),
             "root_cause": sections.get("root_cause"),
             "severity": sections.get("severity"),
-            "recommended_actions": sections.get("recommended_actions")
+            "recommended_actions": sections.get("recommended_actions"),
         }
+
+        if code_context:
+            result["analysis"]["error_location"] = sections.get("error_location")
+            result["analysis"]["suggested_fix"] = sections.get("suggested_fix")
+            result["source_files_fetched"] = source_files_fetched
 
         result["success"] = True
 
@@ -105,6 +152,9 @@ def analyze_log(log_string: str) -> Dict[str, Any]:
         print(f"\nWHAT HAPPENED:\n{sections.get('what_happened', 'N/A')}")
         print(f"\nROOT CAUSE:\n{sections.get('root_cause', 'N/A')}")
         print(f"\nSEVERITY:\n{sections.get('severity', 'N/A')}")
+        if code_context:
+            print(f"\nERROR LOCATION:\n{sections.get('error_location', 'N/A')}")
+            print(f"\nSUGGESTED FIX:\n{sections.get('suggested_fix', 'N/A')}")
         print(f"\nRECOMMENDED ACTIONS:\n{sections.get('recommended_actions', 'N/A')}")
         print("=" * 60)
         print("Analysis complete")
@@ -131,8 +181,20 @@ def parse_analysis_sections(analysis: str) -> Dict[str, str]:
         "what_happened": None,
         "root_cause": None,
         "severity": None,
-        "recommended_actions": None
+        "error_location": None,
+        "suggested_fix": None,
+        "recommended_actions": None,
     }
+
+    # Map of lowercase keywords to section keys
+    section_headers = [
+        ("what happened", "what_happened"),
+        ("root cause", "root_cause"),
+        ("severity", "severity"),
+        ("error location", "error_location"),
+        ("suggested fix", "suggested_fix"),
+        ("recommended action", "recommended_actions"),
+    ]
 
     lines = analysis.split("\n")
     current_section = None
@@ -142,25 +204,16 @@ def parse_analysis_sections(analysis: str) -> Dict[str, str]:
         line_lower = line.lower()
 
         # Detect section headers
-        if "what happened" in line_lower:
+        matched_section = None
+        for keyword, section_key in section_headers:
+            if keyword in line_lower:
+                matched_section = section_key
+                break
+
+        if matched_section:
             if current_section and current_content:
                 sections[current_section] = "\n".join(current_content).strip()
-            current_section = "what_happened"
-            current_content = []
-        elif "root cause" in line_lower:
-            if current_section and current_content:
-                sections[current_section] = "\n".join(current_content).strip()
-            current_section = "root_cause"
-            current_content = []
-        elif "severity" in line_lower:
-            if current_section and current_content:
-                sections[current_section] = "\n".join(current_content).strip()
-            current_section = "severity"
-            current_content = []
-        elif "recommended action" in line_lower:
-            if current_section and current_content:
-                sections[current_section] = "\n".join(current_content).strip()
-            current_section = "recommended_actions"
+            current_section = matched_section
             current_content = []
         elif current_section and line.strip():
             # Add content to current section (skip markdown headers)
@@ -195,6 +248,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     print(f"Event keys: {list(event.keys())}")
 
     log_string = None
+    github_repo_url = None
+    github_token = None
 
     try:
         # Pattern 1: API Gateway
@@ -203,12 +258,14 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if isinstance(body, str):
                 body = json.loads(body)
             log_string = body.get('log') or body.get('log_string')
+            github_repo_url = body.get('github_repo_url')
+            github_token = body.get('github_token')
 
         # Pattern 2: Direct invocation
-        elif 'log' in event:
-            log_string = event['log']
-        elif 'log_string' in event:
-            log_string = event['log_string']
+        elif 'log' in event or 'log_string' in event:
+            log_string = event.get('log') or event.get('log_string')
+            github_repo_url = event.get('github_repo_url')
+            github_token = event.get('github_token')
 
         # Pattern 3: CloudWatch Logs
         elif 'awslogs' in event:
@@ -232,6 +289,12 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 response = s3.get_object(Bucket=bucket, Key=key)
                 log_string = response['Body'].read().decode('utf-8')
 
+        # Also check top-level event for GitHub params (fallback for any pattern)
+        if not github_repo_url:
+            github_repo_url = event.get('github_repo_url')
+        if not github_token:
+            github_token = event.get('github_token')
+
         if not log_string:
             return {
                 'statusCode': 400,
@@ -244,7 +307,13 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
         # Analyze the log
         print(f"Analyzing log (length: {len(log_string)} chars)")
-        result = analyze_log(log_string)
+        if github_repo_url:
+            print(f"GitHub repo context: {github_repo_url}")
+        result = analyze_log(
+            log_string,
+            github_repo_url=github_repo_url,
+            github_token=github_token,
+        )
 
         status_code = 200 if result['success'] else 500
 
