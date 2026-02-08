@@ -6,7 +6,12 @@ import re
 import urllib3
 from typing import Dict, List, Optional, Tuple
 
-http = urllib3.PoolManager()
+try:
+    import certifi
+    http = urllib3.PoolManager(cert_reqs="CERT_REQUIRED", ca_certs=certifi.where())
+except ImportError:
+    # certifi not available (e.g. Lambda runtime) — use system defaults
+    http = urllib3.PoolManager()
 
 GITHUB_API_BASE = "https://api.github.com"
 
